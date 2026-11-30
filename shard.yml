@@ -1,0 +1,19 @@
+name: garnet-text-layout
+version: 0.1.0
+crystal: ">= 1.19.1"
+license: MIT
+description: Unicode paragraph layout for Garnet glyph runs
+dependencies:
+  garnet-text:
+    path: ../text
+  fribidi:
+    path: ../fribidi.cr
+  unibreak:
+    path: ../unibreak.cr
+development_dependencies:
+  garnet-content:
+    path: ../content
+  garnet-text-harfbuzz:
+    path: ../text-harfbuzz
+  harfbuzz:
+    path: ../harfbuzz.cr
