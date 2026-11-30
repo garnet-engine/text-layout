@@ -5,15 +5,21 @@ license: MIT
 description: Unicode paragraph layout for Garnet glyph runs
 dependencies:
   garnet-text:
-    path: ../text
+    github: garnet-engine/text
+    branch: main
   fribidi:
-    path: ../fribidi.cr
+    github: garnet-engine/fribidi.cr
+    branch: main
   unibreak:
-    path: ../unibreak.cr
+    github: garnet-engine/unibreak.cr
+    branch: main
 development_dependencies:
   garnet-content:
-    path: ../content
+    github: garnet-engine/content
+    branch: main
   garnet-text-harfbuzz:
-    path: ../text-harfbuzz
+    github: garnet-engine/text-harfbuzz
+    branch: main
   harfbuzz:
-    path: ../harfbuzz.cr
+    github: garnet-engine/harfbuzz.cr
+    branch: main
