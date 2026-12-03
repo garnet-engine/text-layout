@@ -1,6 +1,7 @@
 require "garnet-text"
 require "fribidi"
 require "unibreak"
+require "./garnet-text-layout/rich_text"
 
 module Garnet::Text
   enum WrapMode
