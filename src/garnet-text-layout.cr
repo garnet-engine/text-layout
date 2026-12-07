@@ -230,20 +230,31 @@ module Garnet::Text
       Graphics::Drawing.record { |recorder| recorder.draw(primitive(paint)) }
     end
 
+    @placed = {} of Tuple(Garnet::Color | Graphics::Gradient | Graphics::ImagePattern, Int32) => Array(Graphics::Draw)
+
     protected def each_draw(paint, tolerance : Float64, &block : Graphics::Draw ->)
-      @lines.each do |line|
-        line.runs.each do |positioned|
-          positioned.run.primitive(paint).each_draw(tolerance) do |draw|
-            positions = draw.mesh.positions.to_a
-            positions.each_slice(2).with_index do |point, i|
-              positions[2*i] = point[0] + positioned.x
-              positions[2*i + 1] = point[1] + positioned.baseline
+      key = {paint, ::Math.log2(tolerance).floor.to_i.clamp(-30, 30)}
+      unless cached = @placed[key]?
+        @placed.clear if @placed.size >= 8
+        cached = [] of Graphics::Draw
+        @lines.each do |line|
+          line.runs.each do |positioned|
+            positioned.run.primitive(paint).each_draw(tolerance) do |draw|
+              positions = draw.mesh.positions.to_a
+              idx = 0
+              while idx + 1 < positions.size
+                positions[idx] += positioned.x
+                positions[idx + 1] += positioned.baseline
+                idx += 2
+              end
+              mesh = draw.mesh.with_positions(Graphics::Stream(Float32).new(positions))
+              cached << Graphics::Draw.new(mesh, draw.material)
             end
-            draw.mesh = draw.mesh.with_positions(Graphics::Stream(Float32).new(positions))
-            block.call(draw)
           end
         end
+        @placed[key] = cached
       end
+      cached.each { |draw| block.call(Graphics::Draw.new(draw.mesh, draw.material)) }
     end
 
     private def hard_ranges(value : String) : Array(HardRange)
