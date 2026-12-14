@@ -23,6 +23,8 @@ entity << Garnet::Graphics::Components::Drawable.new(paragraph.primitive)
 
 `Paragraph#lines` returns copied line arrays with logical UTF-8 ranges, top/baseline metrics, visual positioned runs, and advance widths. `bounds` reports ink rather than layout extent. `hit_test(x, y)` maps a visual point to a source `Caret`; `position(caret)` maps a representable cluster edge back to paragraph coordinates and returns nil inside a ligature or other indivisible shaped cluster. Caret offsets always count UTF-8 bytes.
 
+Natural-width measurement checks each hard line as a whole. Lines that fit skip the word-by-word search. Narrow layouts still break at Unicode opportunities and reshape each visible line, keeping an overwide word or grapheme intact.
+
 Word wrapping uses Unicode line opportunities. Grapheme wrapping additionally permits emergency breaks between extended grapheme clusters. Hard CR, LF, CRLF, line-separator and paragraph-separator boundaries create lines without being passed into the shaper. Start/end alignment follows the resolved base direction. Font fallback selects the first provider covering an entire grapheme cluster, so marks and ZWJ sequences are never split across fonts. Arrays supplied by callers and returned by the API are copied.
 
 This shard is sequential and backend-neutral. It depends on the neutral text/vector contracts plus the small FriBidi and libunibreak adapters; it has no renderer, host, scene, ECS, or HarfBuzz dependency. A font provider supplies shaping and Unicode script identification. `garnet-text-harfbuzz` is the first such provider.
