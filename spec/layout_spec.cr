@@ -9,6 +9,36 @@ private def layout_fonts
   {sans, arabic}
 end
 
+private class CountingLayoutFont < Garnet::Text::HarfBuzzFont
+  getter lookups = 0
+
+  def script(char : Char) : String?
+    @lookups += 1
+    super
+  end
+end
+
+it "measures a long single line without reshaping every word prefix" do
+  font = CountingLayoutFont.new(Garnet::Content::FileSource.new(HarfBuzz::Testing::SANS))
+  family = Garnet::Text::FontFamily.new([font.as(Garnet::Text::Font)])
+  source = "queued e\u0301 " * 32
+  paragraph = Garnet::Text::Paragraph.layout(source, family,
+    Garnet::Text::ParagraphStyle.new(size: 13_f32, width: 1_000_000_f32))
+  paragraph.lines.map(&.text).should eq([source])
+  paragraph.lines.first.width.should be_close(font.shape(source, 13_f32).advance_x, 0.01_f32)
+  font.lookups.should be <= source.size * 2
+end
+
+it "advances by one Unicode break when even the first word overflows" do
+  sans, _ = layout_fonts
+  family = Garnet::Text::FontFamily.new([sans.as(Garnet::Text::Font)])
+  words = ["x\u0301 ", "péché ", "fjord ", "fox"]
+  paragraph = Garnet::Text::Paragraph.layout(words.join, family,
+    Garnet::Text::ParagraphStyle.new(size: 13_f32, width: 0.001_f32))
+  paragraph.lines.map(&.text).should eq(words)
+  paragraph.lines.map(&.byte_start).should eq([0, 4, 12, 18])
+end
+
 it "retains paragraph mesh versions while isolating callback edits and tolerance changes" do
   sans, _ = layout_fonts
   family = Garnet::Text::FontFamily.new([sans.as(Garnet::Text::Font)])

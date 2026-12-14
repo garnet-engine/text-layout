@@ -121,7 +121,7 @@ module Garnet::Text
     getter style : ParagraphStyle
     @lines : Array(Line)
 
-    private record Segment, first : Int32, last : Int32, level : UInt8, script : String, font : Font
+    private record Segment, chars : Range(Int32, Int32), level : UInt8, script : String, font : Font
     private record HardRange, first : Int32, last : Int32
 
     # Lays out horizontal UTF-8 *text* using *family* and *style*.
@@ -286,21 +286,22 @@ module Garnet::Text
       if style.wrap.grapheme?
         candidates = (candidates + Unibreak::GraphemeBreaks.new(source, style.language).offsets).sort.uniq
       end
+      # A UI label first measures its natural width. If the entire line
+      # fits, shaping every successively longer prefix is unnecessary.
+      return [0...source.bytesize] if candidates.size == 1 || measure(source) <= style.width
+
       result = [] of Range(Int32, Int32)
-      first = 0
-      while first < source.bytesize
-        fitting = nil.as(Int32?)
-        next_boundary = candidates.find { |candidate| candidate > first }.not_nil!
-        candidates.each do |candidate|
-          next if candidate <= first
-          measured = measure(source.byte_slice(first, candidate - first))
-          if measured <= style.width
-            fitting = candidate
-          else
-            break
-          end
+      first = index = 0
+      while index < candidates.size
+        # Keep the cursor at the first unused break. Take at least one
+        # word (or grapheme), even when it is wider than the line.
+        start = index
+        while index < candidates.size
+          break if measure(source.byte_slice(first, candidates[index] - first)) > style.width
+          index += 1
         end
-        last = fitting || next_boundary
+        index += 1 if index == start
+        last = candidates[index - 1]
         result << (first...last)
         first = last
       end
@@ -338,10 +339,11 @@ module Garnet::Text
       base = bidi.base_direction.rtl? ? Direction::RTL : Direction::LTR
       return {[] of Tuple(GlyphRun, Int32), 0_f32, base} if source.empty?
       chars = [] of Tuple(Char, Int32, Int32, UInt8, String)
+      primary = @family.fonts.first
       byte = index = 0
       source.each_char do |char|
         last = byte + char.bytesize
-        script = @family.fonts.first.script(char) || "Zyyy"
+        script = primary.script(char) || "Zyyy"
         chars << {char, byte, last, bidi.level(index), script}
         byte = last
         index += 1
@@ -363,33 +365,34 @@ module Garnet::Text
           following = resolved[i]
         end
       end
-      fonts = Array(Font).new(chars.size, @family.fonts.first)
-      cluster_first = 0
+      fonts = Array(Font).new(chars.size, primary)
+      cluster_first = char_index = 0
       Unibreak::GraphemeBreaks.new(source, style.language).offsets.each do |last|
         font = @family.font_for(source.byte_slice(cluster_first, last - cluster_first))
-        chars.each_with_index { |char, i| fonts[i] = font if cluster_first <= char[1] < last }
+        while char_index < chars.size && chars[char_index][1] < last
+          fonts[char_index] = font
+          char_index += 1
+        end
         cluster_first = last
       end
       segments = [] of Segment
       first = 0
       (1..chars.size).each do |i|
         if i == chars.size || chars[i][3].odd? != chars[first][3].odd? || resolved[i] != resolved[first] || !fonts[i].same?(fonts[first])
-          segments << Segment.new(chars[first][1], chars[i - 1][2], chars[first][3], resolved[first], fonts[first])
+          segments << Segment.new(first...i, chars[first][3], resolved[first], fonts[first])
           first = i
         end
       end
       visual = bidi.visual_indices
       rank = Array(Int32).new(chars.size, 0)
       visual.each_with_index { |logical, visual_index| rank[logical] = visual_index }
-      segments.sort_by! do |segment|
-        char_first = chars.index { |char| char[1] == segment.first }.not_nil!
-        char_last = chars.index { |char| char[2] == segment.last }.not_nil!
-        (char_first..char_last).min_of { |i| rank[i] }
-      end
+      segments.sort_by! { |segment| segment.chars.min_of { |i| rank[i] } }
       output = segments.map do |segment|
-        value = source.byte_slice(segment.first, segment.last - segment.first)
+        first_byte = chars[segment.chars.begin][1]
+        end_byte = chars[segment.chars.end - 1][2]
+        value = source.byte_slice(first_byte, end_byte - first_byte)
         direction = segment.level.odd? ? Direction::RTL : Direction::LTR
-        {segment.font.shape(value, style.size, direction, segment.script, style.language).as(GlyphRun), segment.first}
+        {segment.font.shape(value, style.size, direction, segment.script, style.language).as(GlyphRun), first_byte}
       end
       width = output.sum { |entry| entry[0].advance_x.abs.to_f64 }.to_f32
       {output, width, base}
