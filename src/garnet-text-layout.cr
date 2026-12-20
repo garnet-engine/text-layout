@@ -1,6 +1,7 @@
 require "garnet-text"
 require "fribidi"
 require "unibreak"
+require "./garnet-text-layout/paragraph_flow"
 require "./garnet-text-layout/rich_text"
 
 module Garnet::Text
@@ -122,7 +123,7 @@ module Garnet::Text
     @lines : Array(Line)
 
     private record Segment, chars : Range(Int32, Int32), level : UInt8, script : String, font : Font
-    private record HardRange, first : Int32, last : Int32
+    include ParagraphFlow
 
     # Lays out horizontal UTF-8 *text* using *family* and *style*.
     #
@@ -257,28 +258,6 @@ module Garnet::Text
       cached.each { |draw| block.call(Graphics::Draw.new(draw.mesh, draw.material)) }
     end
 
-    private def hard_ranges(value : String) : Array(HardRange)
-      ranges = [] of HardRange
-      first = byte = 0
-      skip_lf = false
-      value.each_char do |char|
-        size = char.bytesize
-        if char == '\n' && skip_lf
-          first = byte + size
-          skip_lf = false
-        elsif char == '\r' || char == '\n' || char == '\u2028' || char == '\u2029'
-          ranges << HardRange.new(first, byte)
-          first = byte + size
-          skip_lf = char == '\r'
-        else
-          skip_lf = false
-        end
-        byte += size
-      end
-      ranges << HardRange.new(first, value.bytesize)
-      ranges
-    end
-
     private def wrap_ranges(source : String) : Array(Range(Int32, Int32))
       return [0...0] if source.empty?
       candidates = Unibreak::LineBreaks.new(source, style.language).offsets
@@ -317,11 +296,7 @@ module Garnet::Text
       shaped, width, base = shape_runs(source)
       ascent, descent = @family.metrics(style.size)
       line_height = style.line_height || ascent + descent
-      x = case style.align
-          when .center? then (style.width - width)/2
-          when .end?    then base.rtl? ? 0_f32 : style.width - width
-          else               base.rtl? ? style.width - width : 0_f32
-          end
+      x = line_origin(width, base)
       baseline = y + ascent + (line_height - ascent - descent)/2
       positioned = [] of PositionedRun
       shaped.each do |entry|
@@ -334,9 +309,7 @@ module Garnet::Text
     end
 
     private def shape_runs(source : String) : Tuple(Array(Tuple(GlyphRun, Int32)), Float32, Direction)
-      requested = style.base_direction.try { |value| value.rtl? ? FriBidi::BaseDirection::RTL : FriBidi::BaseDirection::LTR } || FriBidi::BaseDirection::Auto
-      bidi = FriBidi::Paragraph.new(source, requested)
-      base = bidi.base_direction.rtl? ? Direction::RTL : Direction::LTR
+      bidi, base = resolve_bidi(source)
       return {[] of Tuple(GlyphRun, Int32), 0_f32, base} if source.empty?
       chars = [] of Tuple(Char, Int32, Int32, UInt8, String)
       primary = @family.fonts.first
@@ -349,22 +322,7 @@ module Garnet::Text
         index += 1
       end
       resolved = chars.map(&.[4])
-      previous = nil.as(String?)
-      resolved.each_with_index do |script, i|
-        if common_script?(script)
-          resolved[i] = previous if previous
-        else
-          previous = script
-        end
-      end
-      following = nil.as(String?)
-      (resolved.size - 1).downto(0) do |i|
-        if common_script?(resolved[i])
-          resolved[i] = following || "Latn"
-        else
-          following = resolved[i]
-        end
-      end
+      resolve_scripts(resolved)
       fonts = Array(Font).new(chars.size, primary)
       cluster_first = char_index = 0
       Unibreak::GraphemeBreaks.new(source, style.language).offsets.each do |last|
@@ -396,10 +354,6 @@ module Garnet::Text
       end
       width = output.sum { |entry| entry[0].advance_x.abs.to_f64 }.to_f32
       {output, width, base}
-    end
-
-    private def common_script?(script : String) : Bool
-      script == "Zyyy" || script == "Zinh" || script == "Zzzz"
     end
 
     private def boundary?(offset : Int32) : Bool

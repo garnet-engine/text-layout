@@ -55,3 +55,89 @@ describe Garnet::Text::RichParagraph do
     drawing.size.should be > 0
   end
 end
+
+private def bilingual_fonts
+  fonts = rich_font_set
+  arabic = Garnet::Text::HarfBuzzFont.new(Garnet::Content::FileSource.new(HarfBuzz::Testing::ARABIC))
+  Garnet::Text::RichFontSet.new(Garnet::Text::FontFamily.new(fonts.regular.fonts + [arabic.as(Garnet::Text::Font)]), icons: fonts.icons)
+end
+
+describe "Attributed paragraph direction" do
+  it "shapes Arabic with the fallback face and positions Latin links and icons in visual order" do
+    fonts = bilingual_fonts
+    style = Garnet::Text::ParagraphStyle.new(22_f32, 500_f32, language: "ar")
+    para = Garnet::Text::RichParagraph.from_markup("<b>سلام</b> <icon=star/> <link=map>Map 12</link>", fonts, style)
+    line = para.lines.first
+    line.x.should be_close(style.width - line.width, 0.01_f32)
+    word = line.runs.find!(&.span.style.bold?)
+    rtl = word.run || fail("Missing Arabic run")
+    rtl.direction.rtl?.should be_true
+    rtl.font.should be(fonts.regular.fonts.last)
+    rtl.glyphs.first.byte_start.should be > rtl.glyphs.last.byte_start
+    star = line.runs.find!(&.span.icon?)
+    link = line.runs.find!(&.span.style.link)
+    link.x.should be < star.x
+    star.x.should be < word.x
+    line.runs.select(&.span.style.link).join(&.span.text).should eq("Map 12")
+    para.link_at(star.x + 1, line.height / 2).should be_nil
+    para.link_regions.each do |target, x, y, width, height|
+      para.link_at(x + width/2, y + height/2).should eq(target)
+    end
+    para.drawing.size.should be > 0
+  end
+
+  it "keeps the base direction across soft breaks and resolves each hard paragraph independently" do
+    fonts = bilingual_fonts
+    style = Garnet::Text::ParagraphStyle.new(20_f32, 80_f32)
+    para = Garnet::Text::RichParagraph.from_markup("سلام <link=go>Continue</link>\r\nNext\u2028\n", fonts, style)
+    lines = para.lines
+    lines.size.should eq(5)
+    lines[1].x.should be_close(style.width - lines[1].width, 0.01_f32)
+    lines[1].runs.first.run.try(&.direction.ltr?).should be_true
+    lines[2].x.should eq(0)
+    lines.last.runs.should be_empty
+    lines[3].runs.should be_empty
+  end
+
+  it "honors explicit direction and end alignment for neutral runs" do
+    style = Garnet::Text::ParagraphStyle.new(18_f32, 300_f32, align: :end, base_direction: :rtl)
+    line = Garnet::Text::RichParagraph.from_markup("<link=n>42</link>", bilingual_fonts, style).lines.first
+    line.x.should eq(0)
+  end
+
+  it "hit-tests adjacent links in visual order after a soft break" do
+    style = Garnet::Text::ParagraphStyle.new(18_f32, 120_f32)
+    para = Garnet::Text::RichParagraph.from_markup(
+      "سلامسلامسلامسلامسلام <link=ar>سلام</link> <link=en>Map</link>", bilingual_fonts, style
+    )
+    para.lines.size.should eq(2)
+    line = para.lines.last
+    line.runs.first.span.style.link.should eq("en")
+    line.runs.last.span.style.link.should eq("ar")
+    y = line.top + line.height / 2
+    para.link_at(line.x + 1, y).should eq("en")
+    para.link_at(style.width - 1, y).should eq("ar")
+    para.link_at(style.width - 1, line.top / 2).should be_nil
+  end
+
+  it "treats CRLF across spans as one break and limits the combined source" do
+    fonts = rich_font_set
+    style = Garnet::Text::ParagraphStyle.new(16_f32, 100_f32)
+    para = Garnet::Text::RichParagraph.from_markup("a\r<b>\n</b>b\u2029", fonts, style)
+    para.lines.map { |line| line.runs.join(&.span.text) }.should eq(["a", "b", ""])
+    expect_raises(ArgumentError, /65536 bytes/) do
+      Garnet::Text::RichParagraph.from_markup("x" * 65_534 + "<icon=star/>", fonts, style)
+    end
+  end
+
+  it "keeps style boundaries out of word and grapheme break decisions" do
+    fonts = bilingual_fonts
+    style = Garnet::Text::ParagraphStyle.new(16_f32, 1_f32)
+    word = Garnet::Text::RichParagraph.from_markup("Air<b>ship</b>", fonts, style)
+    word.lines.size.should eq(1)
+    word.lines.first.runs.map(&.span.text).should eq(["Air", "ship"])
+    small = Garnet::Text::ParagraphStyle.new(16_f32, 1_f32, wrap: :grapheme)
+    graphemes = Garnet::Text::RichParagraph.from_markup("e<b>\u0301</b>x", fonts, small)
+    graphemes.lines.map { |line| line.runs.join(&.span.text) }.should eq(["e\u0301", "x"])
+  end
+end

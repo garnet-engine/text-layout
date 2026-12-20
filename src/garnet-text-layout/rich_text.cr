@@ -239,9 +239,13 @@ module Garnet::Text
   # Attributed multi-span paragraph supporting inline bold/italic/color/size,
   # underline/strikethrough, clickable links, and inline vector icons.
   class RichParagraph
+    include ParagraphFlow
+
+    private record Face, owner : Int32, font : Font, script : String, level : UInt8
+
     private record Atom, span : RichSpan, run : GlyphRun?, width : Float32,
       ascent : Float32, descent : Float32, size : Float32,
-      synthetic_bold : Bool, synthetic_italic : Bool, newline : Bool
+      synthetic_bold : Bool, synthetic_italic : Bool, first : Int32, last : Int32, break_after : Bool
 
     getter style : ParagraphStyle
     getter spans : Array(RichSpan)
@@ -260,8 +264,14 @@ module Garnet::Text
     end
 
     private def initialize(@spans : Array(RichSpan), @fonts : RichFontSet, @style : ParagraphStyle)
-      atoms = build_atoms
-      @lines = wrap_atoms(atoms)
+      @lines = [] of RichLine
+      source, owners = logical_text
+      hard_ranges(source).each do |range|
+        part = source.byte_slice(range.first, range.last - range.first)
+        bidi, base = resolve_bidi(part)
+        atoms = build_atoms(part, owners, range.first, bidi)
+        wrap_atoms(atoms, bidi, base)
+      end
     end
 
     def lines : Array(RichLine)
@@ -381,80 +391,116 @@ module Garnet::Text
       end
     end
 
-    private def build_atoms : Array(Atom)
+    # A single logical stream lets punctuation and line breaks see through
+    # markup. Inline icons participate as neutral object replacements.
+    private def logical_text
+      owners = [] of Int32
+      source = String.build do |io|
+        @spans.each_with_index do |span, index|
+          value = span.icon? ? "\uFFFC" : span.text
+          unless value.valid_encoding? && value.bytesize <= 65_536 - owners.size
+            raise ArgumentError.new("Paragraph input must be valid UTF-8 within 65536 bytes")
+          end
+          io << value
+          value.bytesize.times { owners << index }
+        end
+      end
+      {source, owners}
+    end
+
+    private def build_atoms(source, owners, offset, bidi)
       atoms = [] of Atom
-      @spans.each do |span|
-        if span.icon?
-          sz = span.icon_size || span.style.size || @style.size
-          atoms << Atom.new(span, nil, sz, sz * 0.85_f32, sz * 0.15_f32, sz, false, false, false)
+      return atoms if source.empty?
+      breaks = Unibreak::LineBreaks.new(source, style.language).offsets
+      raise ArgumentError.new("Paragraph break opportunity limit exceeded") if breaks.size > 16_384
+      stops = breaks.to_set
+      primary = @fonts.regular.fonts.first
+      scripts = source.chars.map { |char| primary.script(char) || "Zyyy" }
+      resolve_scripts(scripts)
+
+      # A cluster belongs to the span of its first character, even if markup
+      # falls between a base and a combining mark.
+      first = cursor = 0
+      pending = nil.as(Face?)
+      Unibreak::GraphemeBreaks.new(source, style.language).offsets.each do |last|
+        byte = bidi.byte_offset(cursor)
+        next if last <= byte
+        owner = owners[offset + byte]
+        span = @spans[owner]
+        family = @fonts.resolve(span.style.bold?, span.style.italic?)[0]
+        font = family.font_for(source.byte_slice(byte, last - byte))
+        face = Face.new(owner, font, scripts[cursor], bidi.level(cursor))
+        if pending && pending != face
+          atoms << shape_atom(source, bidi, pending, first, cursor, false)
+          first = cursor
+        end
+        while bidi.byte_offset(cursor) < last
+          cursor += 1
+        end
+        if style.wrap.grapheme? || stops.includes?(last) || last == source.bytesize
+          atoms << shape_atom(source, bidi, face, first, cursor, true)
+          first = cursor
+          pending = nil
         else
-          append_text_atoms(span, atoms)
+          pending = face
         end
       end
       atoms
     end
 
-    private def append_text_atoms(span : RichSpan, atoms : Array(Atom)) : Nil
-      size = span.style.size || @style.size
-      family, syn_bold, syn_italic = @fonts.resolve(span.style.bold?, span.style.italic?)
+    private def shape_atom(source, bidi, face, first, last, break_after) : Atom
+      span = @spans[face.owner]
+      size = span.style.size || style.size
+      if span.icon?
+        size = span.icon_size || size
+        return Atom.new(span, nil, size, size * 0.85_f32, size * 0.15_f32, size, false, false, first, last, break_after)
+      end
+      family, bold, italic = @fonts.resolve(span.style.bold?, span.style.italic?)
       ascent, descent = family.metrics(size)
-      parts = span.text.split('\n', remove_empty: false)
-      parts.each_with_index do |part, part_idx|
-        if part_idx > 0
-          atoms << Atom.new(span, nil, 0_f32, ascent, descent, size, syn_bold, syn_italic, true)
-        end
-        next if part.empty?
-        tokenize_chunks(part).each do |chunk|
-          font = family.font_for(chunk)
-          script = font.script(chunk.chars.first) || "Latn"
-          shaped = font.shape(chunk, size, Direction::LTR, script, @style.language)
-          chunk_span = RichSpan.new(chunk, span.style)
-          atoms << Atom.new(chunk_span, shaped, shaped.advance_x.abs.to_f32, ascent, descent, size, syn_bold, syn_italic, false)
-        end
-      end
+      byte = bidi.byte_offset(first)
+      chunk = source.byte_slice(byte, bidi.byte_offset(last) - byte)
+      direction = face.level.odd? ? Direction::RTL : Direction::LTR
+      run = face.font.shape(chunk, size, direction, face.script, style.language)
+      Atom.new(RichSpan.new(chunk, span.style), run, run.advance_x.abs.to_f32,
+        ascent, descent, size, bold, italic, first, last, break_after)
     end
 
-    private def tokenize_chunks(source : String) : Array(String)
-      breaks = @style.wrap.grapheme? ? Unibreak::GraphemeBreaks.new(source, @style.language).offsets : Unibreak::LineBreaks.new(source, @style.language).offsets
-      chunks = [] of String
-      first = 0
-      breaks.each do |last|
-        next if last <= first
-        chunks << source.byte_slice(first, last - first)
-        first = last
-      end
-      chunks << source.byte_slice(first, source.bytesize - first) if first < source.bytesize
-      chunks
-    end
-
-    private def wrap_atoms(atoms : Array(Atom)) : Array(RichLine)
-      lines = [] of RichLine
-      current = [] of Atom
-      current_width = 0_f32
-      y = 0_f32
-      atoms.each do |atom|
-        if atom.newline
-          line = finalize_line(current, y)
-          lines << line
-          y += line.height
-          current.clear
-          current_width = 0_f32
-        elsif !current.empty? && current_width + atom.width > @style.width
-          line = finalize_line(current, y)
-          lines << line
-          y += line.height
-          current = [atom]
-          current_width = atom.width
-        else
-          current << atom
-          current_width += atom.width
+    private def wrap_atoms(atoms, bidi, base)
+      start = word = 0
+      width = next_width = 0_f32
+      atoms.each_with_index do |atom, index|
+        next_width += atom.width
+        next unless atom.break_after
+        if word > start && width + next_width > style.width
+          append_line(atoms[start...word], bidi, base)
+          start = word
+          width = 0_f32
         end
+        width += next_width
+        next_width = 0_f32
+        word = index + 1
       end
-      lines << finalize_line(current, y) if !current.empty? || lines.empty?
-      lines
+      append_line(atoms[start..], bidi, base)
     end
 
-    private def finalize_line(atoms : Array(Atom), y : Float32) : RichLine
+    # Reorder after wrapping, using levels from the entire hard paragraph.
+    # Glyphs inside a run are already in visual order from the font provider.
+    private def visual_order(atoms, bidi)
+      return atoms if atoms.size < 2 || atoms.all? { |atom| bidi.level(atom.first).zero? }
+      first = atoms.first.first
+      count = atoms.last.last - first
+      rank = Array(Int32).new(count, 0)
+      bidi.visual_indices(first, count).each_with_index { |logical, visual| rank[logical - first] = visual }
+      atoms.sort_by! { |atom| (atom.first...atom.last).min_of { |i| rank[i - first] } }
+    end
+
+    private def append_line(atoms, bidi, base)
+      raise ArgumentError.new("Paragraph line limit exceeded") if @lines.size >= 4096
+      y = @lines.last?.try { |line| line.top + line.height } || 0_f32
+      @lines << finalize_line(visual_order(atoms, bidi), y, base)
+    end
+
+    private def finalize_line(atoms : Array(Atom), y : Float32, base : Direction) : RichLine
       default_ascent, default_descent = @fonts.regular.metrics(@style.size)
       ascent = atoms.max_of?(&.ascent) || default_ascent
       descent = atoms.max_of?(&.descent) || default_descent
@@ -465,11 +511,7 @@ module Garnet::Text
                       natural_height
                     end
       total_width = atoms.sum(&.width.to_f64).to_f32
-      start_x = case @style.align
-                when .center? then (@style.width - total_width) * 0.5_f32
-                when .end?    then @style.width - total_width
-                else               0_f32
-                end
+      start_x = line_origin(total_width, base)
       baseline = y + ascent + (line_height - natural_height) * 0.5_f32
       cursor = start_x
       positioned = atoms.map do |atom|
